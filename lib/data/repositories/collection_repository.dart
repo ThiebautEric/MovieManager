@@ -179,6 +179,11 @@ class SupabaseLibraryRepository implements LibraryRepository {
   // _loadAll en cours, partagé pour ne pas lancer deux rechargements complets
   // en parallèle (resume + rejoin realtime arrivent quasi en même temps).
   Future<void>? _loading;
+  // Un chargement complet a été appliqué : le rattrapage incrémental, s'il
+  // revient après, ne doit plus rien toucher.
+  bool _networkApplied = false;
+  int _loadRetries = 0;
+  bool _disposed = false;
 
   StreamController<List<CollectionView>>? _collectionCtrl;
   StreamController<List<HistoryView>>? _historyCtrl;
@@ -216,6 +221,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
         //      supprime la péremption au démarrage et le besoin de refresh manuel.
         _loadSnapshot();
         _loadAll();
+        if (_emitted) _loadDelta();
         _subscribeRealtime();
       }
     }
@@ -376,6 +382,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
         _selectAll('wishlist').catchError((_) => <Map<String, dynamic>>[]),
       ]);
       netSw.stop();
+      if (_disposed) return;
       _plog('réseau _loadAll (Future.wait des 5 tables): '
           '${netSw.elapsedMilliseconds} ms');
       final films = results[0];
@@ -384,6 +391,8 @@ class SupabaseLibraryRepository implements LibraryRepository {
       final hist = results[3];
       final wish = results[4];
       _applyRows(films, seasons, coll, hist, wish, tag: 'réseau');
+      _networkApplied = true;
+      _loadRetries = 0;
       _saveSnapshot(films, seasons, coll, hist, wish);
       totalSw.stop();
       _plog('_loadAll total (réseau + parse + rebuild + save): '
@@ -392,12 +401,83 @@ class SupabaseLibraryRepository implements LibraryRepository {
       debugPrint('[repo] _loadAll échoué : $e');
       // Si un instantané (ou un chargement précédent) est déjà affiché, une
       // panne réseau ne doit pas casser l'écran : on garde le cache local et on
-      // réessaiera à la prochaine ouverture. Sinon, on propage l'erreur.
-      if (_emitted) return;
+      // retente en arrière-plan plutôt que de laisser l'instantané figé jusqu'à
+      // un refresh manuel. Sinon, on propage l'erreur.
+      if (_emitted) {
+        if (!_disposed && _loadRetries < 3) {
+          _loadRetries++;
+          Future.delayed(Duration(seconds: 5 * _loadRetries), () {
+            if (!_disposed) _loadAll();
+          });
+        }
+        return;
+      }
       _loaded = false;
       _collectionCtrl?.addError(e, st);
       _historyCtrl?.addError(e, st);
       _wishlistCtrl?.addError(e, st);
+    }
+  }
+
+  /// Rattrapage rapide après l'instantané : ne demande que les lignes créées
+  /// depuis (quelques Ko, au lieu du catalogue complet de _loadAll) pour
+  /// afficher tout de suite les dernières fiches. _loadAll reste la référence
+  /// pour les modifications et suppressions.
+  Future<void> _loadDelta() async {
+    DateTime? latest(Iterable<DateTime?> dates) => dates
+        .whereType<DateTime>()
+        .fold<DateTime?>(null, (m, d) => m == null || d.isAfter(m) ? d : m);
+
+    Future<List<Map<String, dynamic>>> createdSince(
+        String table, String column, DateTime? since) async {
+      if (since == null) return const [];
+      final rows = await _client
+          .from(table)
+          .select()
+          .eq('user_id', _userId)
+          .gt(column, since.toUtc().toIso8601String());
+      return (rows as List).cast<Map<String, dynamic>>();
+    }
+
+    try {
+      final sw = Stopwatch()..start();
+      final entries = await Future.wait([
+        createdSince('collection', 'added_at',
+            latest(_collection.map((e) => e.addedAt))),
+        createdSince('history', 'created_at',
+            latest(_history.map((e) => e.createdAt))),
+        createdSince('wishlist', 'added_at',
+            latest(_wishlist.map((e) => e.addedAt)))
+            .catchError((_) => <Map<String, dynamic>>[]),
+      ]);
+      final filmIds = {
+        for (final rows in entries)
+          for (final row in rows) row['film_id'] as String,
+      }.toList();
+      // Gros écart (longue absence) : _loadAll fera le travail.
+      if (filmIds.isEmpty || filmIds.length > 200) return;
+      final catalog = await Future.wait([
+        _client.from('films').select().eq('user_id', _userId)
+            .inFilter('id', filmIds),
+        _client.from('film_seasons').select().eq('user_id', _userId)
+            .inFilter('film_id', filmIds),
+      ]);
+      if (_networkApplied || _disposed) return;
+      for (final (table, rows) in [
+        ('films', catalog[0]),
+        ('film_seasons', catalog[1]),
+        ('collection', entries[0]),
+        ('history', entries[1]),
+        ('wishlist', entries[2]),
+      ]) {
+        for (final row in (rows as List).cast<Map<String, dynamic>>()) {
+          _applyChange(table, row, isDelete: false);
+        }
+      }
+      _rebuild();
+      _plog('delta: ${sw.elapsedMilliseconds} ms (${filmIds.length} film(s))');
+    } catch (e) {
+      debugPrint('[repo] rattrapage incrémental échoué : $e');
     }
   }
 
@@ -475,45 +555,52 @@ class SupabaseLibraryRepository implements LibraryRepository {
     try {
       final isDelete = p.eventType == PostgresChangeEvent.delete;
       final row = isDelete ? p.oldRecord : p.newRecord;
-      final id = row['id'] as String?;
-      if (id == null) return;
-      switch (table) {
-        case 'films':
-          if (isDelete) {
-            final old = _filmsById.remove(id);
-            if (old != null) _filmsByKey.remove(old.mediaKey);
-          } else {
-            final f = Film.fromJson(p.newRecord);
-            final old = _filmsById[id];
-            if (old != null) _filmsByKey.remove(old.mediaKey);
-            if (f.id != null) {
-              _filmsById[f.id!] = f;
-              _filmsByKey[f.mediaKey] = f;
-            }
-          }
-        case 'film_seasons':
-          _seasons = isDelete
-              ? _seasons.where((e) => e.id != id).toList()
-              : [..._seasons.where((e) => e.id != id), FilmSeason.fromJson(p.newRecord)];
-        case 'collection':
-          _collection = isDelete
-              ? _collection.where((e) => e.id != id).toList()
-              : [..._collection.where((e) => e.id != id), CollectionEntry.fromJson(p.newRecord)];
-        case 'history':
-          _history = isDelete
-              ? _history.where((e) => e.id != id).toList()
-              : [..._history.where((e) => e.id != id), HistoryEntry.fromJson(p.newRecord)];
-        case 'wishlist':
-          _wishlist = isDelete
-              ? _wishlist.where((e) => e.id != id).toList()
-              : [..._wishlist.where((e) => e.id != id), WishlistEntry.fromJson(p.newRecord)];
-        default:
-          return;
-      }
-      _rebuild();
+      if (_applyChange(table, row, isDelete: isDelete)) _rebuild();
     } catch (e) {
       _plog('realtime $table: apply error $e');
     }
+  }
+
+  /// Insère/remplace (ou retire) une ligne dans le cache de sa table, sans
+  /// reconstruire les vues. Renvoie false si la ligne est ignorée.
+  bool _applyChange(String table, Map<String, dynamic> row,
+      {required bool isDelete}) {
+    final id = row['id'] as String?;
+    if (id == null) return false;
+    switch (table) {
+      case 'films':
+        if (isDelete) {
+          final old = _filmsById.remove(id);
+          if (old != null) _filmsByKey.remove(old.mediaKey);
+        } else {
+          final f = Film.fromJson(row);
+          final old = _filmsById[id];
+          if (old != null) _filmsByKey.remove(old.mediaKey);
+          if (f.id != null) {
+            _filmsById[f.id!] = f;
+            _filmsByKey[f.mediaKey] = f;
+          }
+        }
+      case 'film_seasons':
+        _seasons = isDelete
+            ? _seasons.where((e) => e.id != id).toList()
+            : [..._seasons.where((e) => e.id != id), FilmSeason.fromJson(row)];
+      case 'collection':
+        _collection = isDelete
+            ? _collection.where((e) => e.id != id).toList()
+            : [..._collection.where((e) => e.id != id), CollectionEntry.fromJson(row)];
+      case 'history':
+        _history = isDelete
+            ? _history.where((e) => e.id != id).toList()
+            : [..._history.where((e) => e.id != id), HistoryEntry.fromJson(row)];
+      case 'wishlist':
+        _wishlist = isDelete
+            ? _wishlist.where((e) => e.id != id).toList()
+            : [..._wishlist.where((e) => e.id != id), WishlistEntry.fromJson(row)];
+      default:
+        return false;
+    }
+    return true;
   }
 
   void _rebuild() {
@@ -951,6 +1038,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
 
   @override
   void dispose() {
+    _disposed = true;
     final channel = _channel;
     if (channel != null) {
       _channel = null;
