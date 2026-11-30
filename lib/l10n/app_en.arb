@@ -234,6 +234,7 @@
   "sagaBadge": "Saga",
   "sagaAddFavoriteTooltip": "Add franchise to favorites",
   "sagaRemoveFavoriteTooltip": "Remove franchise from favorites",
+  "sagaNotFound": "This franchise no longer exists on TMDB.",
   "sagaOwnedCount": "{owned} / {total} in your library",
   "@sagaOwnedCount": {
     "placeholders": {

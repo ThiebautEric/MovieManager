@@ -234,6 +234,7 @@
   "sagaBadge": "Reihe",
   "sagaAddFavoriteTooltip": "Reihe zu Favoriten hinzufügen",
   "sagaRemoveFavoriteTooltip": "Reihe aus Favoriten entfernen",
+  "sagaNotFound": "Diese Reihe existiert bei TMDB nicht mehr.",
   "sagaOwnedCount": "{owned} / {total} in deiner Bibliothek",
   "@sagaOwnedCount": {
     "placeholders": {

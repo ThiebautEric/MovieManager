@@ -1462,6 +1462,12 @@ abstract class AppLocalizations {
   /// **'Retirer la saga des favoris'**
   String get sagaRemoveFavoriteTooltip;
 
+  /// No description provided for @sagaNotFound.
+  ///
+  /// In fr, this message translates to:
+  /// **'Cette saga n\'existe plus chez TMDB.'**
+  String get sagaNotFound;
+
   /// No description provided for @sagaOwnedCount.
   ///
   /// In fr, this message translates to:

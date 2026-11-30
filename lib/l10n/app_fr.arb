@@ -522,6 +522,7 @@
   "sagaBadge": "Saga",
   "sagaAddFavoriteTooltip": "Ajouter la saga aux favoris",
   "sagaRemoveFavoriteTooltip": "Retirer la saga des favoris",
+  "sagaNotFound": "Cette saga n'existe plus chez TMDB.",
   "sagaOwnedCount": "{owned} / {total} dans ta bibliothèque",
   "@sagaOwnedCount": {
     "placeholders": {

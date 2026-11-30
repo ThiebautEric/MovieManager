@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -66,9 +67,48 @@ class SagaScreen extends ConsumerWidget {
       ),
       body: async.when(
         loading: () => const Center(child: CircularProgressIndicator()),
-        error: (e, _) =>
-            Center(child: Text(context.l10n.errorMessage(friendlyError(e)))),
+        error: (e, _) => e is DioException && e.response?.statusCode == 404
+            ? _SagaGone(
+                collectionId: collectionId,
+                canRemove: isFav && !ref.watch(isViewingAsProvider),
+              )
+            : Center(child: Text(context.l10n.errorMessage(friendlyError(e)))),
         data: (c) => _SagaBody(saga: c),
+      ),
+    );
+  }
+}
+
+/// Saga supprimée chez TMDB (404) : message clair et retrait des favoris.
+class _SagaGone extends ConsumerWidget {
+  const _SagaGone({required this.collectionId, required this.canRemove});
+
+  final int collectionId;
+  final bool canRemove;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.link_off, size: 48),
+            const SizedBox(height: 12),
+            Text(context.l10n.sagaNotFound, textAlign: TextAlign.center),
+            if (canRemove) ...[
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                icon: const Icon(Icons.star_border),
+                label: Text(context.l10n.sagaRemoveFavoriteTooltip),
+                onPressed: () => ref
+                    .read(favoriteCollectionsProvider.notifier)
+                    .toggle(collectionId: collectionId, name: ''),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

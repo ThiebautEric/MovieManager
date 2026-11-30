@@ -830,6 +830,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get sagaRemoveFavoriteTooltip => 'Remove franchise from favorites';
 
   @override
+  String get sagaNotFound => 'This franchise no longer exists on TMDB.';
+
+  @override
   String sagaOwnedCount(int owned, int total) {
     return '$owned / $total in your library';
   }
