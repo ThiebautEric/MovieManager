@@ -129,7 +129,6 @@ bool _sameMeta(Film a, Film b) =>
     a.posterPath == b.posterPath &&
     a.originCountry == b.originCountry &&
     a.runtime == b.runtime &&
-    a.overview == b.overview &&
     a.originalTitle == b.originalTitle &&
     a.collectionId == b.collectionId &&
     _intSetEq(a.genres, b.genres) &&
@@ -184,6 +183,10 @@ class SupabaseLibraryRepository implements LibraryRepository {
   bool _networkApplied = false;
   int _loadRetries = 0;
   bool _disposed = false;
+  // JSON du dernier instantané lu ou écrit : évite de recompresser à l'identique.
+  String? _snapshotJson;
+  Timer? _snapshotTimer;
+  Timer? _rebuildTimer;
 
   StreamController<List<CollectionView>>? _collectionCtrl;
   StreamController<List<HistoryView>>? _historyCtrl;
@@ -232,6 +235,11 @@ class SupabaseLibraryRepository implements LibraryRepository {
   // v2 : JSON compressé gzip + base64. Sur le web, shared_preferences écrit
   // dans localStorage, plafonné par le navigateur à ~5 Mo par site.
   static const _snapshotPrefix = 'cloud_snapshot_v2_';
+  // Colonnes lues par Film.fromJson : `overview`, jamais affiché depuis la
+  // bibliothèque (la fiche le prend chez TMDB), n'est pas chargé.
+  static const _filmColumns = 'id,tmdb_id,media_type,title,original_title,'
+      'poster_path,release_year,runtime,origin_country,genres,cast_ids,'
+      'collection_id';
   static const _legacySnapshotPrefix = 'cloud_snapshot_v1_';
 
   /// Clé de l'instantané, isolée par utilisateur (jamais de fuite entre comptes).
@@ -279,6 +287,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       final decodeSw = Stopwatch()..start();
       final text = utf8.decode(GZipDecoder().decodeBytes(base64Decode(raw)));
       final snap = jsonDecode(text) as Map<String, dynamic>;
+      _snapshotJson = text;
       decodeSw.stop();
       _plog('snapshot: ${(raw.length / 1024).toStringAsFixed(0)} Ko, '
           'jsonDecode ${decodeSw.elapsedMilliseconds} ms');
@@ -291,6 +300,22 @@ class SupabaseLibraryRepository implements LibraryRepository {
       // Instantané absent/corrompu : on ignore, le réseau prendra le relais.
       debugPrint('[repo] lecture de l\'instantané échouée : $e');
     }
+  }
+
+  /// Programme l'écriture de l'instantané : la compression gzip (Dart pur, sur
+  /// le thread UI côté web) ne doit pas concurrencer le premier rendu.
+  void _scheduleSnapshot(
+    List<Map<String, dynamic>> films,
+    List<Map<String, dynamic>> seasons,
+    List<Map<String, dynamic>> coll,
+    List<Map<String, dynamic>> hist,
+    List<Map<String, dynamic>> wish,
+  ) {
+    if (readOnly) return;
+    _snapshotTimer?.cancel();
+    _snapshotTimer = Timer(const Duration(seconds: 3), () {
+      if (!_disposed) _saveSnapshot(films, seasons, coll, hist, wish);
+    });
   }
 
   /// Écrit l'instantané après un chargement réseau réussi (best-effort).
@@ -306,16 +331,21 @@ class SupabaseLibraryRepository implements LibraryRepository {
     var jsonSize = 0;
     var storedSize = 0;
     try {
-      // L'ancien format occupe le quota localStorage : à libérer avant d'écrire.
-      await _prefs.remove('$_legacySnapshotPrefix$_userId');
       final encodeSw = Stopwatch()..start();
-      final bytes = utf8.encode(jsonEncode({
+      final json = jsonEncode({
         'films': films,
         'seasons': seasons,
         'collection': coll,
         'history': hist,
         'wishlist': wish,
-      }));
+      });
+      if (json == _snapshotJson) {
+        _plog('saveSnapshot: inchangé, ignoré');
+        return;
+      }
+      // L'ancien format occupe le quota localStorage : à libérer avant d'écrire.
+      await _prefs.remove('$_legacySnapshotPrefix$_userId');
+      final bytes = utf8.encode(json);
       final encoded = base64Encode(GZipEncoder().encode(bytes)!);
       encodeSw.stop();
       jsonSize = bytes.length;
@@ -324,6 +354,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       final ok = await _prefs.setString(_snapshotKey, encoded);
       writeSw.stop();
       if (!ok) throw StateError('setString a renvoyé false');
+      _snapshotJson = json;
       debugPrint('[repo] instantané : ${ko(jsonSize)} JSON → '
           '${ko(storedSize)} stockés');
       _plog('saveSnapshot: encode ${encodeSw.elapsedMilliseconds} ms, '
@@ -332,6 +363,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       debugPrint('[repo] saveSnapshot échoué (${ko(jsonSize)} JSON → '
           '${ko(storedSize)} stockés) : $e');
       // Mieux vaut aucun instantané qu'un instantané périmé affiché au démarrage.
+      _snapshotJson = null;
       try {
         await _prefs.remove(_snapshotKey);
       } catch (_) {}
@@ -340,7 +372,8 @@ class SupabaseLibraryRepository implements LibraryRepository {
 
   /// Charge une table en entier en paginant (PostgREST plafonne à 1000 lignes
   /// par requête ; on enchaîne les pages jusqu'à épuisement).
-  Future<List<Map<String, dynamic>>> _selectAll(String table) async {
+  Future<List<Map<String, dynamic>>> _selectAll(String table,
+      {String columns = '*'}) async {
     const pageSize = 1000;
     final out = <Map<String, dynamic>>[];
     var from = 0;
@@ -349,7 +382,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
     while (true) {
       final rows = await _client
           .from(table)
-          .select()
+          .select(columns)
           .eq('user_id', _userId)
           .order('id')
           .range(from, from + pageSize - 1);
@@ -374,7 +407,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       // Charge les 5 tables en parallèle — gain ~200 ms vs séquentiel.
       final netSw = Stopwatch()..start();
       final results = await Future.wait([
-        _selectAll('films'),
+        _selectAll('films', columns: _filmColumns),
         _selectAll('film_seasons'),
         _selectAll('collection'),
         _selectAll('history'),
@@ -393,7 +426,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       _applyRows(films, seasons, coll, hist, wish, tag: 'réseau');
       _networkApplied = true;
       _loadRetries = 0;
-      _saveSnapshot(films, seasons, coll, hist, wish);
+      _scheduleSnapshot(films, seasons, coll, hist, wish);
       totalSw.stop();
       _plog('_loadAll total (réseau + parse + rebuild + save): '
           '${totalSw.elapsedMilliseconds} ms');
@@ -457,7 +490,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       // Gros écart (longue absence) : _loadAll fera le travail.
       if (filmIds.isEmpty || filmIds.length > 200) return;
       final catalog = await Future.wait([
-        _client.from('films').select().eq('user_id', _userId)
+        _client.from('films').select(_filmColumns).eq('user_id', _userId)
             .inFilter('id', filmIds),
         _client.from('film_seasons').select().eq('user_id', _userId)
             .inFilter('film_id', filmIds),
@@ -555,7 +588,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
     try {
       final isDelete = p.eventType == PostgresChangeEvent.delete;
       final row = isDelete ? p.oldRecord : p.newRecord;
-      if (_applyChange(table, row, isDelete: isDelete)) _rebuild();
+      if (_applyChange(table, row, isDelete: isDelete)) _scheduleRebuild();
     } catch (e) {
       _plog('realtime $table: apply error $e');
     }
@@ -603,7 +636,18 @@ class SupabaseLibraryRepository implements LibraryRepository {
     return true;
   }
 
+  /// Regroupe les mises à jour en rafale (backfill, échos temps réel) en une
+  /// seule reconstruction des vues, donc un seul rebuild de tous les écrans.
+  void _scheduleRebuild() {
+    _rebuildTimer ??= Timer(const Duration(milliseconds: 300), () {
+      _rebuildTimer = null;
+      if (!_disposed) _rebuild();
+    });
+  }
+
   void _rebuild() {
+    _rebuildTimer?.cancel();
+    _rebuildTimer = null;
     final seasonByKey = <String, FilmSeason>{
       for (final s in _seasons)
         if (s.filmId != null) _seasonKey(s.filmId!, s.seasonNumber): s,
@@ -806,7 +850,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
         else
           s,
     ];
-    _rebuild();
+    _scheduleRebuild();
   }
 
   @override
@@ -950,7 +994,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
               )
             : e)
         .toList();
-    _rebuild();
+    _scheduleRebuild();
   }
 
   @override
@@ -1027,18 +1071,21 @@ class SupabaseLibraryRepository implements LibraryRepository {
       'origin_country': merged.originCountry,
       'cast_ids': merged.castIds,
       'runtime': merged.runtime,
-      'overview': merged.overview,
+      // Non chargé au démarrage : ne jamais effacer celui déjà en base.
+      if (merged.overview?.isNotEmpty ?? false) 'overview': merged.overview,
       'original_title': merged.originalTitle,
       'genres': merged.genres,
     }).eq('id', existing.id!).eq('user_id', _userId);
     _filmsById[existing.id!] = merged;
     _filmsByKey[merged.mediaKey] = merged;
-    _rebuild();
+    _scheduleRebuild();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _snapshotTimer?.cancel();
+    _rebuildTimer?.cancel();
     final channel = _channel;
     if (channel != null) {
       _channel = null;

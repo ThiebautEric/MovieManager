@@ -25,30 +25,45 @@ class PosterImage extends StatelessWidget {
   final String size;
   final BoxFit fit;
 
+  // Tailles d'affiche TMDB : [size] reste le maximum, on descend au plus petit
+  // palier qui couvre la largeur physique réelle.
+  static const _posterWidths = [185, 342, 500, 780];
+
   @override
   Widget build(BuildContext context) {
-    final url = TmdbClient.imageUrl(posterPath, size: size);
     final bg = Theme.of(context).colorScheme.surfaceContainerHighest;
-    if (url == null) {
+    if (posterPath == null || posterPath!.isEmpty) {
       return Container(
         color: bg,
         child: const Center(child: Icon(Icons.movie, size: 40)),
       );
     }
 
-    final sourceWidth = int.tryParse(size.replaceFirst('w', ''));
+    final requestedWidth = int.tryParse(size.replaceFirst('w', ''));
+
+    /// URL et largeur de décodage adaptées à la place disponible.
+    (String, int?) resolve(BuildContext context, BoxConstraints constraints) {
+      if (requestedWidth == null || constraints.maxWidth.isInfinite) {
+        return (TmdbClient.imageUrl(posterPath, size: size)!, null);
+      }
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final physical = (constraints.maxWidth * dpr).round();
+      var width = requestedWidth;
+      if (_posterWidths.contains(requestedWidth)) {
+        width = _posterWidths.firstWhere(
+            (w) => w >= physical && w <= requestedWidth,
+            orElse: () => requestedWidth);
+      }
+      final url = TmdbClient.imageUrl(posterPath, size: 'w$width')!;
+      return (url, physical > 0 && physical < width ? physical : null);
+    }
 
     if (kIsWeb) {
       // Le navigateur gère le cache HTTP ; on borne juste la taille de décodage
       // mémoire à la taille physique d'affichage (grilles d'affiches denses).
       return LayoutBuilder(
         builder: (context, constraints) {
-          int? cacheWidth;
-          if (sourceWidth != null && !constraints.maxWidth.isInfinite) {
-            final dpr = MediaQuery.devicePixelRatioOf(context);
-            final physical = (constraints.maxWidth * dpr).round();
-            if (physical > 0 && physical < sourceWidth) cacheWidth = physical;
-          }
+          final (url, cacheWidth) = resolve(context, constraints);
           return Image.network(
             url,
             fit: fit,
@@ -67,12 +82,7 @@ class PosterImage extends StatelessWidget {
     // Mobile : cache disque étendu + optimisation mémoire via memCacheWidth.
     return LayoutBuilder(
       builder: (context, constraints) {
-        int? memWidth;
-        if (sourceWidth != null && !constraints.maxWidth.isInfinite) {
-          final dpr = MediaQuery.devicePixelRatioOf(context);
-          final physical = (constraints.maxWidth * dpr).round();
-          if (physical > 0 && physical < sourceWidth) memWidth = physical;
-        }
+        final (url, memWidth) = resolve(context, constraints);
         return CachedNetworkImage(
           imageUrl: url,
           fit: fit,

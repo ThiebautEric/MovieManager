@@ -42,6 +42,9 @@ class HomeShell extends ConsumerStatefulWidget {
 class _HomeShellState extends ConsumerState<HomeShell>
     with WidgetsBindingObserver {
   int _index = 0;
+  // Onglets déjà ouverts : les autres ne sont montés qu'à leur première visite
+  // (sinon l'IndexedStack les construit tous et charge leurs affiches).
+  final Set<int> _visited = {};
 
   bool _backfilling = false;
 
@@ -448,7 +451,11 @@ class _HomeShellState extends ConsumerState<HomeShell>
       }
     });
 
-    final tabs = IndexedStack(index: _index, children: pages);
+    _visited.add(_index);
+    final tabs = IndexedStack(index: _index, children: [
+      for (var i = 0; i < pages.length; i++)
+        _visited.contains(i) ? pages[i] : const SizedBox.shrink(),
+    ]);
 
     if (isWide) {
       // tabs reste toujours dans le tree (Offstage quand un détail est ouvert)
