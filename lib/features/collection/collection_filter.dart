@@ -5,6 +5,7 @@ import '../../data/models/collection_entry.dart';
 import '../../data/models/film.dart';
 import '../../data/models/history_entry.dart';
 import '../../data/repositories/collection_repository.dart';
+import '../../tmdb/tmdb_providers.dart';
 
 /// Drapeau emoji à partir d'un code pays ISO-3166-1 alpha-2 (ex. « FR » → 🇫🇷).
 String countryFlag(String iso) {
@@ -153,7 +154,10 @@ class CollectionFilter {
   }
 
   /// Critères portant sur le film (type, genre, pays, année, acteur favori).
-  bool matchesFilm(Film f) {
+  ///
+  /// [sagaTmdbIds] : films de la saga filtrée selon TMDB (liste de l'écran
+  /// Saga) ; null tant qu'elle n'est pas chargée.
+  bool matchesFilm(Film f, {Set<int>? sagaTmdbIds}) {
     if (mediaType != null && f.mediaType != mediaType) return false;
     if (genreId != null && !f.genres.contains(genreId)) return false;
     if (country != null && f.originCountry != country) return false;
@@ -161,17 +165,20 @@ class CollectionFilter {
     if (favoritePersonId != null && !f.castIds.contains(favoritePersonId)) {
       return false;
     }
-    if (favoriteCollectionId != null &&
-        f.collectionId != favoriteCollectionId) {
-      return false;
+    if (favoriteCollectionId != null) {
+      // Même règle que l'écran Saga ; collection_id seulement en attendant TMDB.
+      final inSaga = sagaTmdbIds != null
+          ? f.mediaType == 'movie' && sagaTmdbIds.contains(f.tmdbId)
+          : f.collectionId == favoriteCollectionId;
+      if (!inSaga) return false;
     }
     return true;
   }
 
   /// Visionnage : critères film + note exacte de la séance.
   /// rating == -1 → filtre les visionnages sans note.
-  bool matchesHistory(HistoryView v) {
-    if (!matchesFilm(v.film)) return false;
+  bool matchesHistory(HistoryView v, {Set<int>? sagaTmdbIds}) {
+    if (!matchesFilm(v.film, sagaTmdbIds: sagaTmdbIds)) return false;
     if (rating != null) {
       if (rating == -1 ? v.rating != null : v.rating != rating) return false;
     }
@@ -220,16 +227,28 @@ final historyFilterProvider =
 final collectionFilterProvider =
     StateProvider<CollectionFilter>((ref) => const CollectionFilter());
 
+/// Films (ids TMDB) de la saga [collectionId] selon TMDB — null tant que la
+/// liste n'est pas chargée ou si aucune saga n'est filtrée.
+Set<int>? _sagaTmdbIds(Ref ref, int? collectionId) {
+  if (collectionId == null) return null;
+  final saga = ref.watch(collectionProvider(collectionId)).value;
+  return saga?.parts.map((p) => p.tmdbId).toSet();
+}
+
 /// Historique filtré, du plus récent au plus ancien.
 final filteredHistoryProvider = Provider<List<HistoryView>>((ref) {
   final all = ref.watch(historyStreamProvider).value ?? [];
   final filter = ref.watch(historyFilterProvider);
-  return all.where(filter.matchesHistory).toList();
+  final saga = _sagaTmdbIds(ref, filter.favoriteCollectionId);
+  return all.where((v) => filter.matchesHistory(v, sagaTmdbIds: saga)).toList();
 });
 
 /// Collection filtrée (tous supports).
 final filteredCollectionProvider = Provider<List<CollectionView>>((ref) {
   final all = ref.watch(collectionStreamProvider).value ?? [];
   final filter = ref.watch(collectionFilterProvider);
-  return all.where((c) => filter.matchesFilm(c.film)).toList();
+  final saga = _sagaTmdbIds(ref, filter.favoriteCollectionId);
+  return all
+      .where((c) => filter.matchesFilm(c.film, sagaTmdbIds: saga))
+      .toList();
 });

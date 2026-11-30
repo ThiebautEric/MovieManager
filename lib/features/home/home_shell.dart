@@ -112,7 +112,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
       // le séquentiel tout en restant dans les limites de l'API TMDB.
       const batchSize = 5;
       for (int i = 0; i < targets.length; i += batchSize) {
-        if (!mounted) break;
+        // Interrompu : la version n'est pas marquée traitée, on reprendra.
+        if (!mounted) return;
         final batch = targets.sublist(i, (i + batchSize).clamp(0, targets.length));
         await Future.wait(batch.map((f) async {
           try {
