@@ -1075,6 +1075,7 @@ class SupabaseLibraryRepository implements LibraryRepository {
       if (merged.overview?.isNotEmpty ?? false) 'overview': merged.overview,
       'original_title': merged.originalTitle,
       'genres': merged.genres,
+      'collection_id': merged.collectionId,
     }).eq('id', existing.id!).eq('user_id', _userId);
     _filmsById[existing.id!] = merged;
     _filmsByKey[merged.mediaKey] = merged;
